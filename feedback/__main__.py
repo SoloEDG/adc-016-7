@@ -24,6 +24,7 @@ def main():
     train.add_argument("--workers", type=int, default=1)
     train.add_argument("--parallel", action="store_true")
     train.add_argument("--steps", type=int, default=1)
+    train.add_argument("--statistic", choices=("accumulation", "energy"), default="accumulation")
     args = parser.parse_args()
     if args.command == "fixture":
         events = example() if args.size is None else generate(args.size)
@@ -44,13 +45,13 @@ def main():
         elif args.command == "metrics":
             print(json.dumps(evaluate(rows, [row.score for row in rows])))
         else:
-            model = Model()
+            model = Model(statistic=args.statistic)
             history = [train_step(model, rows, args.workers, parallel=args.parallel)
                        for _ in range(args.steps)]
             scores = [predict(model,row) for row in rows]
             print(json.dumps({"history":history,"weights":model.weights,
-                              "squares":model.accumulation,
-                              "evaluation":evaluate(rows,scores)}, allow_nan=False))
+                              "statistic":model.statistic,"squares":model.accumulation,
+                              "energy":model.energy,"evaluation":evaluate(rows,scores)}, allow_nan=False))
     except ValueError as error:
         parser.exit(2, f"{error}\n")
 

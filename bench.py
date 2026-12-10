@@ -50,10 +50,10 @@ def main():
     expected_scores = [row.score for row in rows]
     metrics, quality = measure(lambda: evaluate(rows, expected_scores))
 
-    def fit(workers):
+    def fit(workers, energy=None):
         model = Model()
         for _ in range(3):
-            train_step(model,rows,workers)
+            train_step(model,rows,workers,energy=energy)
         return model
 
     reference, single = measure(lambda:fit(1))
@@ -61,6 +61,23 @@ def main():
     weight_error = max(abs(sharded.weights[k]-v) for k,v in reference.weights.items())
     square_error = max(abs(sharded.accumulation[k]-v) for k,v in reference.accumulation.items())
     assert weight_error < 1e-12 and square_error < 1e-12
+
+    truth, energy_single = measure(lambda:fit(1, True))
+    measured, energy_split = measure(lambda:fit(7, True))
+    energy_weight_error = max(abs(measured.weights[k]-v) for k,v in truth.weights.items())
+    energy_error = max(abs(measured.energy[k]-v) for k,v in truth.energy.items())
+    assert energy_weight_error < 1e-12 and energy_error < 1e-12
+    assert measured.statistic == "energy" and not measured.accumulation
+
+    # The budget applies to one step across seven logical shards.
+    single_model = Model(statistic="energy")
+
+    def one_energy_step():
+        return train_step(single_model, rows, 7, energy=True)
+
+    step_result, energy_step = measure(one_energy_step)
+    assert step_result["statistic"] == "energy"
+    assert energy_step["median_ns"] < 30_000_000, energy_step["median_ns"]
 
     history = [e for e in events if e["type"]=="feature" and e["seen"] <= cutoff]
     impressions = [e for e in events if e["type"]=="impression" and e["seen"] <= cutoff]
@@ -79,7 +96,11 @@ def main():
     print(json.dumps({"size":count,"seed":16,"event_bytes":len(data),"cutoff":cutoff,
                       "parse":parser,"replay":join,"metrics":quality,"scores":metrics,
                       "training_1":single,"training_7":split,"maximum_weight_difference":weight_error,
-                      "maximum_square_difference":square_error,"native_lookup":native,
+                      "maximum_square_difference":square_error,
+                      "energy_training_1":energy_single,"energy_training_7":energy_split,
+                      "maximum_energy_weight_difference":energy_weight_error,
+                      "maximum_energy_difference":energy_error,
+                      "energy_step_7":energy_step,"energy_step_budget_ns":30_000_000,"native_lookup":native,
                       "native_memory_note":"python_traced_peak measures parent only"},indent=2))
 
 

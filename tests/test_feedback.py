@@ -4,10 +4,11 @@ import math
 import random
 import subprocess
 import unittest
+from dataclasses import replace
 
 from feedback.events import EventReader, encode
 from feedback.replay import Replay
-from feedback.training import Model, train_step
+from feedback.training import Model, train_step, vector
 from feedback.metrics import evaluate
 from feedback.workload import example
 
@@ -101,6 +102,105 @@ class PipelineTests(unittest.TestCase):
             train_step(second, rows, workers=4, parallel=True)
         for key,val in first.weights.items():
             self.assertAlmostEqual(second.weights[key], val, places=14)
+
+
+class EnergyTests(unittest.TestCase):
+    def fixture(self):
+        # Two opposite-direction exposures share coordinate 0 and cancel in the
+        # merged gradient; each still has to keep its own energy.  One exposure
+        # hits coordinate 5 through two sparse fields whose values add to 3.
+        # The third exposure is unlabelled and only creates an empty shard.
+        rows = Replay(example()).rows(20)[:2]
+        shared = replace(rows[0], sample="x", entity="same", sparse=((0, 1), (5, 2), (5, 1)))
+        opposite = replace(rows[1], sample="y", entity="same", sparse=((0, 1),))
+        blank = replace(rows[0], sample="z", label=None, sparse=((0, 1),))
+        return [shared, opposite, blank]
+
+    def test_coordinate_repetition_uses_aggregated_value(self):
+        row = self.fixture()[0]
+        self.assertEqual(vector(row), {0: 1, 5: 3})
+
+    def test_energy_keeps_both_signs_and_cancelled_gradient(self):
+        model = Model()
+        stats = train_step(model, self.fixture(), workers=7, energy=True)
+        self.assertEqual(stats["statistic"], "energy")
+        self.assertEqual(stats["samples"], ["x", "y"])
+        self.assertAlmostEqual(stats["loss"], math.log(2))
+        self.assertEqual(model.weights[0], 0)
+        self.assertEqual(model.accumulation, {})
+        # Row x has residual -0.5 and aggregated value 3 => term -1.5.
+        # Row y has residual +0.5 => term +0.5 on coordinate 0.
+        self.assertAlmostEqual(model.energy[0], (0.5 ** 2 + 0.5 ** 2) / 2)
+        self.assertAlmostEqual(model.energy[5], 1.5 ** 2 / 2)
+
+    def test_same_energy_with_one_and_many_workers(self):
+        rows = self.fixture()
+        single, sharded = Model(statistic="energy"), Model(statistic="energy")
+        for _ in range(4):
+            train_step(single, rows, workers=1, energy=True)
+            train_step(sharded, rows, workers=7, parallel=True, energy=True)
+        for key, value in single.weights.items():
+            self.assertAlmostEqual(sharded.weights[key], value, places=15)
+        for key, value in single.energy.items():
+            self.assertAlmostEqual(sharded.energy[key], value, places=15)
+        self.assertEqual(set(sharded.energy), set(single.energy))
+
+    def multi_step_rows(self):
+        # Cancellation, a repeated coordinate and unlabelled rows (empty shards)
+        # all appear in one batch.
+        batch = Replay(example()).rows(40)[:2]
+        special = self.fixture()
+        return [replace(batch[0], sample="p", sparse=((0, 1), (5, 2), (5, 1))),
+                replace(batch[1], sample="q", sparse=((0, 1),)),
+                replace(batch[0], sample="r"),
+                special[2]]
+
+    def test_multi_step_against_single_batch_reference(self):
+        # A multi-step, one-worker run on the whole batch is the reference for
+        # weights, losses and per-exposure energy after every step.
+        rows = self.multi_step_rows()
+        reference, sharded = Model(statistic="energy"), Model(statistic="energy")
+        for step in range(1, 6):
+            expected = train_step(reference, rows, workers=1, energy=True)
+            actual = train_step(sharded, rows, workers=7, energy=True)
+            self.assertEqual(actual["step"], step)
+            self.assertEqual(actual["samples"], expected["samples"])
+            self.assertAlmostEqual(actual["loss"], expected["loss"], places=14)
+        for key, value in reference.weights.items():
+            self.assertAlmostEqual(sharded.weights[key], value, places=14)
+        for key, value in reference.energy.items():
+            self.assertAlmostEqual(sharded.energy[key], value, places=14)
+        self.assertEqual(set(sharded.energy), set(reference.energy))
+
+    def test_rejects_mixed_statistic_state(self):
+        rows = self.fixture()
+        with self.assertRaisesRegex(ValueError, "exposure energy"):
+            train_step(Model(accumulation={0:1.0}), rows, energy=True)
+        with self.assertRaisesRegex(ValueError, "gradient-square"):
+            train_step(Model(energy={0:1.0}), rows, energy=False)
+        with self.assertRaisesRegex(ValueError, "gradient-square"):
+            train_step(Model(energy={0:1.0}), rows)
+        with self.assertRaisesRegex(ValueError, "unknown statistic"):
+            Model(statistic="bogus")
+
+    def test_accumulation_mode_can_be_requested_explicitly(self):
+        model = Model()
+        stats = train_step(model, self.fixture(), workers=3, energy=False)
+        self.assertEqual(stats["statistic"], "accumulation")
+        self.assertIn(0, model.accumulation)
+        self.assertEqual(model.energy, {})
+
+    def test_energy_survives_an_empty_batch_and_keeps_its_caliber(self):
+        model = Model(statistic="energy")
+        first = train_step(model, self.fixture(), workers=3, energy=True)
+        accrued = dict(model.energy)
+        empty_rows = [replace(row, label=None) for row in self.fixture()]
+        stats = train_step(model, empty_rows, workers=7)
+        self.assertEqual(stats["samples"], [])
+        self.assertIsNone(stats["loss"])
+        self.assertEqual(stats["statistic"], "energy")
+        self.assertEqual(stats["step"], first["step"])
+        self.assertEqual(model.energy, accrued)
 
 
 class NativeTests(unittest.TestCase):

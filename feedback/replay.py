@@ -27,6 +27,10 @@ class Row:
     feature: Optional[Feature]
     label: Optional[int]
     label_time: Optional[int]
+    # Optional caller-supplied sparse fields as ``(coordinate, value)`` pairs.
+    # Several fields may hit the same coordinate; training aggregates them into
+    # the single value that exposure actually uses.
+    sparse: Optional[dict] = None
 
 
 class Replay:
